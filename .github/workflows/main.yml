@@ -2,14 +2,17 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
+    branches: [main, master]
   workflow_dispatch:
 
 concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -26,20 +29,60 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK (preinstalled)
+      - name: Install Android SDK packages
         run: |
-          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
-          SDKM="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
-          ls "$SDKM"
-          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
-          "$SDKM" "platform-tools" "platforms;android-36.1" \
-            || "$SDKM" "platform-tools" "platforms;android-36"
-            
+          set -euo pipefail
+          echo "ANDROID_HOME=$ANDROID_SDK_ROOT" >> "$GITHUB_ENV"
+          sdkmanager="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          if [[ ! -x "$sdkmanager" ]]; then
+            echo "Android SDK manager not found: $sdkmanager" >&2
+            exit 1
+          fi
+          "$sdkmanager" --licenses < <(yes)
+          "$sdkmanager" --install "platform-tools" "platforms;android-36.1"
+
+      - name: Extract Android project from ZIP
+        run: |
+          set -euo pipefail
+          source_zip=$(find . -maxdepth 1 -type f -name '*.zip' -print -quit)
+          if [[ -z "$source_zip" ]]; then
+            echo "No project ZIP found in the repository root" >&2
+            exit 1
+          fi
+          unzip -tq "$source_zip"
+          mkdir android-project
+          unzip -q "$source_zip" -d android-project
+          if [[ ! -f android-project/settings.gradle.kts || ! -f android-project/gradlew ]]; then
+            echo "ZIP does not contain a Gradle Android project at its root" >&2
+            exit 1
+          fi
+
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Generate debug.keystore
+      - name: Generate debug keystore
+        working-directory: android-project
         run: |
           mkdir -p "$HOME/.android"
-          [ -f "$HOME/.android/debug.keystore" ] || keytool -genkeypair -keystore "$HOME/.android/debug.keystore" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
-          [ -f debug.keystore ] || cp "$HOME/.android/debug.keystore" debug.keystore
+          if [[ ! -f "$HOME/.android/debug.keystore" ]]; then
+            keytool -genkeypair -keystore "$HOME/.android/debug.keystore" \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          cp "$HOME/.android/debug.keystore" debug.keystore
+
+      - name: Build debug APK
+        working-directory: android-project
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :app:assembleDebug
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: notetaker-debug-apk
+          path: android-project/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
